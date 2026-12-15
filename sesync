@@ -1,0 +1,350 @@
+#!/bin/bash
+#
+# sesync - sync a folder to external storage and verify every file with SHA-256.
+
+set -euo pipefail
+unset CDPATH
+
+VERSION="1.0.0"
+PROG=$(basename "$0")
+
+DRY_RUN=0
+VERIFY_ONLY=0
+VERBOSE=0
+QUIET=0
+COLOR=1
+LIVE=0    # 1 = show live progress (interactive terminal only)
+BOLD="" RED="" GREEN="" YELLOW="" RESET=""
+
+# ---- Output ----------------------------------------------------------------
+
+say()  { [[ $QUIET -eq 1 ]] || printf '%s\n' "$*"; }
+step() { say ""; say "${BOLD}[$1/4] $2${RESET}"; }
+ok()   { say "  ${GREEN}✓${RESET} $*"; }
+warn() { printf '%s\n' "${YELLOW}warning:${RESET} $*" >&2; }
+die()  { printf '%s\n' "${RED}error:${RESET} $1" >&2; exit "${2:-1}"; }
+usage_error() { die "$1"$'\n'"Try '$PROG --help' for more information." 2; }
+
+setup_output() {
+    [[ -t 1 && -t 2 ]] || return 0
+    [[ $QUIET -eq 1 ]] || LIVE=1
+    if [[ $COLOR -eq 1 && -z ${NO_COLOR:-} && ${TERM:-} != dumb ]]; then
+        BOLD=$'\033[1m' RED=$'\033[31m' GREEN=$'\033[32m'
+        YELLOW=$'\033[33m' RESET=$'\033[0m'
+    fi
+}
+
+show_help() {
+    cat <<EOF
+$PROG $VERSION - verified folder backups
+
+Usage: $PROG [options] SOURCE_DIR BACKUP_DIR
+       $PROG --verify [options] BACKUP_DIR
+
+Arguments:
+  SOURCE_DIR      Folder to back up (never modified)
+  BACKUP_DIR      Folder that mirrors SOURCE_DIR (created if missing)
+
+Options:
+  -n, --dry-run   Preview changes without writing anything
+  -c, --verify    Only verify the backup; copy and change nothing
+  -v, --verbose   List files as they are processed
+  -q, --quiet     Print only warnings and errors
+      --no-color  Disable colors (NO_COLOR also works)
+  -h, --help      Show this help
+  -V, --version   Show the version
+
+What it does:
+  1. Verifies the existing backup against its saved checksums
+  2. Checksums the source files
+  3. Mirrors the source to the backup with rsync, then removes
+     AppleDouble (._*) files from the backup
+  4. Verifies the copy against the source checksums
+
+AppleDouble (._*) files are never copied or checksummed.
+
+With --verify:
+  BACKUP_DIR               check it against the saved checksums
+
+Created next to BACKUP_DIR (NAME is the backup folder's name):
+  Checksums/NAME.SHA256SUMS.txt   checksums of the last backup
+  Trash/NAME/TIMESTAMP/           files that were replaced or deleted
+
+Exit status:
+  0 success            1 failure        2 bad usage
+  3 verification failed                 130 interrupted
+
+Examples:
+  $PROG ~/Documents /Volumes/Drive/Documents
+  $PROG --dry-run ~/Photos /Volumes/Drive/Photos
+  $PROG --verify /Volumes/Drive/Documents
+EOF
+}
+
+# ---- Helpers ---------------------------------------------------------------
+
+# Absolute, symlink-free path of a directory that may not exist yet.
+resolve() {
+    local head=$1 tail="" base
+    while [[ ! -d $head ]]; do
+        tail="/$(basename "$head")$tail"
+        head=$(dirname "$head")
+    done
+    [[ "$tail/" != */../* ]] || return 1
+    base=$(cd -- "$head" && pwd -P) || return 1
+    base="${base%/}$tail"
+    printf '%s\n' "${base:-/}"
+}
+
+count_files() { (cd "$1" && find . -type f ! -name '._*' -print0) | tr -cd '\0' | wc -c | tr -d ' '; }
+count_lines() { wc -l < "$1" | tr -d ' '; }
+
+# Check BACKUP against a manifest, showing progress and only the failures.
+verify() {
+    local manifest=$1
+    [[ -s $manifest ]] || return 0
+    (cd "$BACKUP" && shasum -a 256 -c "$manifest" 2>/dev/null) |
+        awk -v total="$(count_lines "$manifest")" -v live="$LIVE" -v list="$VERBOSE" '
+            { n++ }
+            /: FAILED( open or read)?$/ { if (++bad <= 20) failed[bad] = $0 }
+            /: OK$/ && list { print "  " $0 }
+            live && !list { printf "\r  %d/%d files", n, total > "/dev/stderr" }
+            END {
+                if (live && !list) printf "\r\033[K" > "/dev/stderr"
+                for (i = 1; i <= bad && i <= 20; i++) print "  " failed[i] > "/dev/stderr"
+                if (bad > 20) print "  ... and " (bad - 20) " more" > "/dev/stderr"
+            }'
+}
+
+# Write SHA-256 checksums of all SOURCE files to a file; sets TOTAL.
+checksum_source() {
+    TOTAL=$(count_files "$SOURCE")
+    (cd "$SOURCE" && find . -type f ! -name '._*' -exec shasum -a 256 {} +) |
+        awk -v total="$TOTAL" -v live="$LIVE" -v list="$VERBOSE" '
+            { print; n++ }
+            list { line = $0; sub(/^[^ ]+ +/, "", line); print "  " line > "/dev/stderr" }
+            live && !list { printf "\r  %d/%d files", n, total > "/dev/stderr" }
+            END { if (live && !list) printf "\r\033[K" > "/dev/stderr" }
+        ' |
+        iconv -f UTF-8 -t UTF-8-MAC > "$1" ||
+        die "couldn't read or normalize every source filename"
+}
+
+# Files in BACKUP that a manifest doesn't cover.
+unlisted() {
+    (cd "$BACKUP" && find . -type f ! -name '._*' ! -path '*/.rsync-partial/*') |
+        awk 'FILENAME == ARGV[1] {
+                 escaped = /^\\/
+                 sub(/^[^ ]+ [ *]/, "")
+                 if (escaped) gsub(/\\\\/, "\\")
+                 known[$0]; next
+             }
+             !($0 in known)' "$1" -
+}
+
+# ---- Arguments -------------------------------------------------------------
+
+[[ $# -gt 0 ]] || { show_help >&2; exit 2; }
+
+args=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -n|--dry-run) DRY_RUN=1 ;;
+        -c|--verify)  VERIFY_ONLY=1 ;;
+        -v|--verbose) VERBOSE=1 ;;
+        -q|--quiet)   QUIET=1 ;;
+        --no-color)   COLOR=0 ;;
+        -h|--help)    show_help; exit 0 ;;
+        -V|--version) echo "$PROG $VERSION"; exit 0 ;;
+        --)           shift; args+=("$@"); break ;;
+        -?*)          usage_error "unknown option: $1" ;;
+        *)            args+=("$1") ;;
+    esac
+    shift
+done
+
+[[ $QUIET -eq 0 ]] || VERBOSE=0
+setup_output
+
+if [[ $VERIFY_ONLY -eq 1 ]]; then
+    [[ $DRY_RUN -eq 0 ]] || usage_error "--verify and --dry-run can't be combined"
+    [[ ${#args[@]} -eq 1 ]] || usage_error "--verify expects only BACKUP_DIR"
+else
+    [[ ${#args[@]} -eq 2 ]] || usage_error "expected SOURCE_DIR and BACKUP_DIR"
+fi
+for arg in "${args[@]}"; do
+    [[ -n $arg ]] || usage_error "directory names can't be empty"
+done
+
+for cmd in rsync shasum iconv find awk; do
+    command -v "$cmd" >/dev/null || die "required command not found: $cmd"
+done
+
+# ---- Paths -----------------------------------------------------------------
+
+SOURCE=""
+if [[ ${#args[@]} -eq 2 ]]; then
+    [[ -d ${args[0]} ]] || die "source directory not found: ${args[0]}"
+    SOURCE=$(cd -- "${args[0]}" && pwd -P)
+    DEST=${args[1]}
+else
+    DEST=${args[0]}
+fi
+[[ $DEST == /* ]] || DEST="$PWD/$DEST"
+
+# If the backup is on an external volume, make sure it is mounted.
+if [[ $DEST =~ ^(/Volumes/[^/]+) ]]; then
+    [[ -d ${BASH_REMATCH[1]} ]] || die "${BASH_REMATCH[1]} is not mounted"
+fi
+
+[[ ! -e $DEST || -d $DEST ]] || die "backup path is not a directory: $DEST"
+BACKUP=$(resolve "$DEST") || die "can't resolve backup path: $DEST"
+
+# Checksums and Trash sit next to the backup folder, so a drive root won't work.
+if [[ $BACKUP == / || $BACKUP =~ ^/Volumes/[^/]+$ ]]; then
+    die "BACKUP_DIR must be a folder on the drive, not the drive root"
+fi
+if [[ -n $SOURCE && ( "$BACKUP/" == "${SOURCE%/}/"* || "$SOURCE/" == "$BACKUP/"* ) ]]; then
+    die "source and backup directories must not overlap"
+fi
+
+PARENT=$(dirname "$BACKUP")
+NAME=$(basename "$BACKUP")
+CHECKSUM_DIR="$PARENT/Checksums"
+MANIFEST="$CHECKSUM_DIR/$NAME.SHA256SUMS.txt"
+TRASH="$PARENT/Trash/$NAME/$(date +%Y-%m-%d_%H%M%S)_$$"
+
+say "${BOLD}$PROG $VERSION${RESET}"
+[[ -z $SOURCE ]] || say "  Source: $SOURCE"
+say "  Backup: $BACKUP"
+
+trap 'printf "\n" >&2; warn "interrupted; run the same command again"; exit 130' INT TERM
+
+# ---- Verify only -----------------------------------------------------------
+
+if [[ $VERIFY_ONLY -eq 1 ]]; then
+    [[ -d $BACKUP ]] || die "backup directory not found: $BACKUP"
+
+    [[ -f $MANIFEST ]] || die "no saved checksums: $MANIFEST
+  Run a backup first."
+
+    say ""
+    say "${BOLD}Verifying backup against the saved checksums${RESET}"
+    failed=0
+    verify "$MANIFEST" || failed=1
+
+    extra=$(unlisted "$MANIFEST")
+    if [[ -n $extra ]]; then
+        warn "files in the backup that aren't in the checksums:"
+        printf '%s\n' "$extra" | awk '
+            NR <= 20 { print "  " $0 }
+            END { if (NR > 20) print "  ... and " NR - 20 " more" }' >&2
+        failed=1
+    fi
+
+    [[ $failed -eq 0 ]] || die "verification failed" 3
+    ok "Verification passed. Files checked: $(count_lines "$MANIFEST")"
+    exit 0
+fi
+
+# ---- Dry run ---------------------------------------------------------------
+
+if [[ $DRY_RUN -eq 1 ]]; then
+    say ""
+    say "${BOLD}Dry run: nothing will be written.${RESET}"
+    if [[ ! -d $BACKUP ]]; then
+        total=$(count_files "$SOURCE")
+        echo "  The backup folder doesn't exist yet. Files to copy: $total"
+        exit 0
+    fi
+    rsync --dry-run -rltch --iconv=UTF-8,UTF-8-MAC --exclude "._*" --delete --itemize-changes \
+        "$SOURCE/" "$BACKUP/" |
+        awk '
+            /^\*deleting/ { sub(/^\*deleting +/, ""); print "  delete  " $0; d++; next }
+            /^[<>ch][fLDS]\+/ { sub(/^[^ ]+ /, ""); print "  new     " $0; a++; next }
+            /^[<>ch][fLDS]/ { sub(/^[^ ]+ /, ""); print "  update  " $0; u++; next }
+            END { printf "\n  %d new, %d to update, %d to delete\n", a, u, d }'
+    exit 0
+fi
+
+# ---- Backup ----------------------------------------------------------------
+
+mkdir -p -- "$BACKUP" "$CHECKSUM_DIR"
+
+# Checksums always describe the SOURCE files.
+NEW_MANIFEST="$MANIFEST.new"
+trap 'rm -f "$NEW_MANIFEST" "$MANIFEST.tmp"' EXIT
+step 1 "Verifying existing backup"
+if [[ -s $MANIFEST ]]; then
+    verify "$MANIFEST" || die "the backup doesn't match its saved checksums.
+  To repair: copy good versions into the backup folder, then run again.
+  Or delete this file to skip the check once:
+    $MANIFEST
+  Differing files are then replaced from the source (old ones go to Trash)." 3
+    ok "$(count_lines "$MANIFEST") files intact"
+else
+    say "  Skipped: no checksums from an earlier run"
+fi
+
+step 2 "Checksumming source files"
+checksum_source "$NEW_MANIFEST"
+ok "$TOTAL files"
+
+# Until the copy is confirmed, keep only the old entries that aren't changing,
+# so an interrupted run can't leave stale checksums behind.
+if [[ -f $MANIFEST ]]; then
+    awk 'FILENAME == ARGV[1] { new[$0]; next } $0 in new' \
+        "$NEW_MANIFEST" "$MANIFEST" > "$MANIFEST.tmp"
+    mv "$MANIFEST.tmp" "$MANIFEST"
+fi
+
+step 3 "Synchronizing files"
+rsync_opts=(
+    -rltch
+    --iconv=UTF-8,UTF-8-MAC
+    --exclude "._*"
+    --delete
+    --backup "--backup-dir=$TRASH"
+)
+if [[ $VERBOSE -eq 1 ]]; then
+    rsync_opts+=(--verbose --progress)
+elif [[ $LIVE -eq 1 ]]; then
+    # A single overall progress line needs rsync 3.1+.
+    if rsync --info=progress2 --version >/dev/null 2>&1; then
+        rsync_opts+=(--info=progress2)
+    else
+        rsync_opts+=(--progress)
+    fi
+fi
+
+# Clear ._ files first too, or rsync can't delete folders that still hold them.
+find "$BACKUP" -type f -name '._*' -exec rm -f {} + || true
+
+rsync "${rsync_opts[@]}" "$SOURCE/" "$BACKUP/" ||
+    die "rsync failed (exit $?). Run the backup again."
+ok "Synchronized"
+
+# macOS keeps metadata in ._ files on drives such as exFAT. Delete them from
+# the backup only, without merging the metadata anywhere.
+if find "$BACKUP" -type f -name '._*' -exec rm -f {} +; then
+    ok "Removed AppleDouble files"
+else
+    warn "some ._ files couldn't be removed"
+fi
+
+step 4 "Verifying the copy"
+verify "$NEW_MANIFEST" ||
+    die "the copy doesn't match the source. Run the backup again." 3
+ok "$TOTAL files match the source"
+
+mv "$NEW_MANIFEST" "$MANIFEST"
+
+# ---- Summary ---------------------------------------------------------------
+
+moved=0
+[[ ! -d $TRASH ]] || moved=$(find "$TRASH" ! -type d | wc -l | tr -d ' ')
+
+say ""
+say "${GREEN}${BOLD}Backup complete${RESET} in $((SECONDS / 60))m $((SECONDS % 60))s"
+say "  Checksums: $MANIFEST"
+[[ $moved -eq 0 ]] || say "  Replaced or deleted files ($moved) kept in: $TRASH"
